@@ -219,7 +219,10 @@ pub fn parse_summary_output(raw: &str) -> (String, Option<ExtractedEntities>) {
                         "Warning: baez-entities block was not closed and remainder \
                          is not valid JSON — response likely truncated by max_tokens"
                     );
-                    return (raw.to_string(), None);
+                    // Drop the malformed entity fragment rather than leak it into
+                    // the rendered note. Callers only consume the markdown half
+                    // when entities are `None`.
+                    return (markdown, None);
                 }
             }
         }
@@ -442,57 +445,115 @@ fn call_claude_api(
 }
 
 /// Replace or insert a `## Summary` section in existing markdown content.
-/// If a `## Summary` section exists, replaces its content up to the next `## ` heading.
-/// Otherwise, inserts before `## Notes` or before `---` separator.
+///
+/// The function is YAML-frontmatter aware: it never touches the frontmatter
+/// block, so the leading `---` … `---` fence is always preserved intact. The
+/// summary is replaced in place if a `## Summary` heading already exists in
+/// the body; otherwise it is inserted before `## Notes`, before the body-level
+/// `---` transcript separator, or appended.
+///
+/// If `new_summary` already begins with a `## Summary` heading (as Claude's
+/// default prompt instructs the model to emit), the leading heading is
+/// stripped before the section is rewrapped, so the output never contains a
+/// duplicate `## Summary` heading.
 pub fn update_summary_in_markdown(content: &str, new_summary: &str) -> String {
-    let summary_section = format!("## Summary\n\n{}", new_summary);
+    // Claude's default summary prompt instructs the model to emit `## Summary`
+    // as the first heading. Strip it so we don't end up with two of them once
+    // we re-wrap below.
+    let trimmed = new_summary.trim_start();
+    let summary_body = trimmed
+        .strip_prefix("## Summary")
+        .map(|s| s.trim_start_matches([' ', '\t', '\n']))
+        .unwrap_or(trimmed);
+    let summary_section = format!("## Summary\n\n{}", summary_body);
 
-    // Find existing ## Summary section
-    if let Some(start) = content.find("\n## Summary\n") {
-        let section_start = start + 1; // skip the leading newline
-                                       // Find the end of the summary section (next ## heading or --- separator)
-        let rest = &content[section_start..];
-        let section_end = rest[12..] // skip "## Summary\n\n" prefix to search for next section
+    // Split off YAML frontmatter so insertion logic never touches it. A
+    // baez-written file looks like `---\n{yaml}---\n\n{body}`. Files written
+    // by older versions of baez may have had their frontmatter corrupted —
+    // we still anchor at the first `\n---\n` so subsequent operations work
+    // against the body half of those files too.
+    let (head, body) = split_frontmatter(content);
+
+    // Replace an existing ## Summary section in the body.
+    let summary_anchor = if body.starts_with("## Summary\n") {
+        Some(0usize)
+    } else {
+        body.find("\n## Summary\n").map(|s| s + 1)
+    };
+    if let Some(section_start) = summary_anchor {
+        const HEADING_LEN: usize = "## Summary\n".len();
+        let rest = &body[section_start..];
+        let section_end = rest[HEADING_LEN..]
             .find("\n## ")
-            .map(|pos| section_start + 12 + pos + 1)
+            .map(|pos| section_start + HEADING_LEN + pos + 1)
             .or_else(|| {
-                rest[12..]
+                rest[HEADING_LEN..]
                     .find("\n---")
-                    .map(|pos| section_start + 12 + pos + 1)
+                    .map(|pos| section_start + HEADING_LEN + pos + 1)
             })
-            .unwrap_or(content.len());
+            .unwrap_or(body.len());
 
-        let mut result = String::new();
-        result.push_str(&content[..section_start]);
+        let mut result = String::with_capacity(content.len() + summary_section.len());
+        result.push_str(head);
+        result.push_str(&body[..section_start]);
         result.push_str(&summary_section);
         result.push_str("\n\n");
-        result.push_str(&content[section_end..]);
+        result.push_str(&body[section_end..]);
         return result;
     }
 
-    // No existing summary section — insert before ## Notes or ---
-    if let Some(pos) = content.find("\n## Notes\n") {
-        let insert_at = pos + 1;
-        let mut result = String::new();
-        result.push_str(&content[..insert_at]);
+    // No existing summary — insert before ## Notes, then before the body-level
+    // `---` transcript separator, else append.
+    let insert_anchor = body
+        .find("\n## Notes\n")
+        .map(|p| p + 1)
+        .or_else(|| body.find("\n---\n").map(|p| p + 1));
+
+    if let Some(insert_at) = insert_anchor {
+        let mut result = String::with_capacity(content.len() + summary_section.len() + 4);
+        result.push_str(head);
+        result.push_str(&body[..insert_at]);
         result.push_str(&summary_section);
         result.push_str("\n\n");
-        result.push_str(&content[insert_at..]);
+        result.push_str(&body[insert_at..]);
         return result;
     }
 
-    if let Some(pos) = content.find("\n---\n") {
-        let insert_at = pos + 1;
-        let mut result = String::new();
-        result.push_str(&content[..insert_at]);
-        result.push_str(&summary_section);
-        result.push_str("\n\n");
-        result.push_str(&content[insert_at..]);
-        return result;
+    // Fallback: append at the end. Preserve trailing newline behavior.
+    let mut result = String::with_capacity(content.len() + summary_section.len() + 4);
+    result.push_str(head);
+    result.push_str(body);
+    if !body.ends_with('\n') {
+        result.push('\n');
     }
+    if !body.is_empty() {
+        result.push('\n');
+    }
+    result.push_str(&summary_section);
+    result.push('\n');
+    result
+}
 
-    // Fallback: append at the end
-    format!("{}\n\n{}\n", content, summary_section)
+/// Split markdown content into `(frontmatter_with_fences, body)`.
+///
+/// A baez-written file begins with `---\n`, has a closing `---` on its own
+/// line, and a blank line before the body. The returned `head` includes both
+/// fences and the trailing blank line so `head + body` round-trips the input.
+/// If the content doesn't start with a YAML opening fence, `head` is empty
+/// and `body` is the entire input.
+fn split_frontmatter(content: &str) -> (&str, &str) {
+    if !content.starts_with("---\n") {
+        return ("", content);
+    }
+    let after_open = &content[4..];
+    if let Some(rel_pos) = after_open.find("\n---\n") {
+        let body_start = 4 + rel_pos + "\n---\n".len();
+        (&content[..body_start], &content[body_start..])
+    } else {
+        // Opening fence but no closing fence — treat as no frontmatter to
+        // avoid silently corrupting a file we don't understand.
+        ("", content)
+    }
 }
 
 /// Unified API key lookup with precedence:
@@ -840,6 +901,161 @@ mod tests {
         assert!(result.contains("## Summary\n\nNew summary."));
     }
 
+    /// Baez-written file shape: YAML frontmatter wrapped in `---` fences, then
+    /// title, meta line, `#granola` tag, then a body-level `---` separator
+    /// before the transcript. Inserting a summary must not touch the
+    /// frontmatter fences.
+    fn baez_file_without_summary() -> String {
+        String::from(
+            "---\n\
+             doc_id: abc123\n\
+             source: granola\n\
+             date: 2025-04-15\n\
+             title: Weekly Sync\n\
+             attendees:\n\
+             - Alice\n\
+             - Bob\n\
+             status: substantive\n\
+             generator: baez\n\
+             ---\n\
+             \n\
+             # Weekly Sync\n\
+             \n\
+             _Date: 2025-04-15 | Participants: [[Alice]], [[Bob]]_\n\
+             \n\
+             #granola\n\
+             \n\
+             ---\n\
+             \n\
+             **Alice (00:00:01):** Hello.\n\
+             **Bob (00:00:02):** Hi.\n",
+        )
+    }
+
+    /// Output Claude produces under the default prompt: leads with a `## Summary`
+    /// heading followed by bullets, then more sections.
+    const CLAUDE_STYLE_SUMMARY: &str = "## Summary\n\
+        - Bullet one.\n\
+        - Bullet two.\n\
+        \n\
+        ## Key Decisions\n\
+        - [decision:: Approve Q2 plan]\n\
+        \n\
+        ## Action Items\n\
+        - [ ] [owner:: [[Alice]]] [action:: Ship the thing]\n";
+
+    #[test]
+    fn test_update_summary_preserves_yaml_frontmatter_fences() {
+        let content = baez_file_without_summary();
+        let result = update_summary_in_markdown(&content, CLAUDE_STYLE_SUMMARY);
+
+        // The frontmatter block must remain a clean `---\n{yaml}---\n\n` envelope.
+        assert!(result.starts_with("---\n"));
+        let after_open = &result[4..];
+        let close_pos = after_open
+            .find("\n---\n")
+            .expect("closing --- must still exist");
+        let frontmatter_yaml = &after_open[..close_pos];
+        // Nothing from the summary may have leaked into the frontmatter.
+        assert!(
+            !frontmatter_yaml.contains("## Summary"),
+            "summary heading leaked into frontmatter: {:?}",
+            frontmatter_yaml
+        );
+        assert!(
+            !frontmatter_yaml.contains("Bullet one"),
+            "summary body leaked into frontmatter: {:?}",
+            frontmatter_yaml
+        );
+        // And the frontmatter still parses as YAML.
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(frontmatter_yaml).expect("frontmatter must still be valid YAML");
+        assert_eq!(parsed["doc_id"], serde_yaml::Value::String("abc123".into()));
+    }
+
+    #[test]
+    fn test_update_summary_does_not_double_heading_on_insert() {
+        let content = baez_file_without_summary();
+        let result = update_summary_in_markdown(&content, CLAUDE_STYLE_SUMMARY);
+        let occurrences = result.matches("## Summary").count();
+        assert_eq!(
+            occurrences, 1,
+            "expected exactly one `## Summary` heading, found {} in:\n{}",
+            occurrences, result
+        );
+    }
+
+    #[test]
+    fn test_update_summary_inserts_before_body_separator() {
+        let content = baez_file_without_summary();
+        let result = update_summary_in_markdown(&content, CLAUDE_STYLE_SUMMARY);
+        // Summary must land in the body (after `#granola`) and before the
+        // transcript separator (the body-level `---`).
+        let granola_pos = result.find("#granola").expect("#granola must be present");
+        let summary_pos = result.find("## Summary").expect("summary must be present");
+        let transcript_pos = result
+            .find("**Alice")
+            .expect("transcript must still be present");
+        assert!(granola_pos < summary_pos);
+        assert!(summary_pos < transcript_pos);
+    }
+
+    #[test]
+    fn test_update_summary_replace_in_baez_file_no_double_heading() {
+        // First call inserts the summary, second call replaces it. The
+        // replacement must not produce a duplicate heading or break frontmatter.
+        let content = baez_file_without_summary();
+        let once = update_summary_in_markdown(&content, CLAUDE_STYLE_SUMMARY);
+        let twice = update_summary_in_markdown(
+            &once,
+            "## Summary\n- Updated bullet.\n\n## Key Decisions\nNone.\n",
+        );
+        assert_eq!(twice.matches("## Summary").count(), 1);
+        assert!(twice.contains("Updated bullet"));
+        assert!(!twice.contains("Bullet one"));
+        // Frontmatter remains a valid envelope.
+        assert!(twice.starts_with("---\n"));
+        let close = twice[4..]
+            .find("\n---\n")
+            .expect("closing --- still present");
+        assert!(!twice[4..4 + close].contains("## Summary"));
+    }
+
+    #[test]
+    fn test_update_summary_handles_summary_without_heading_prefix() {
+        // Callers that pass bare bullets (no `## Summary` line) still get a
+        // single heading prepended.
+        let content = baez_file_without_summary();
+        let result = update_summary_in_markdown(&content, "- Bare bullet.\n");
+        assert_eq!(result.matches("## Summary").count(), 1);
+        assert!(result.contains("- Bare bullet."));
+    }
+
+    #[test]
+    fn test_split_frontmatter_with_yaml() {
+        let content = "---\nfoo: bar\n---\n\nbody here\n";
+        let (head, body) = split_frontmatter(content);
+        assert_eq!(head, "---\nfoo: bar\n---\n");
+        assert_eq!(body, "\nbody here\n");
+    }
+
+    #[test]
+    fn test_split_frontmatter_no_yaml() {
+        let content = "# Heading\n\nbody\n";
+        let (head, body) = split_frontmatter(content);
+        assert_eq!(head, "");
+        assert_eq!(body, content);
+    }
+
+    #[test]
+    fn test_split_frontmatter_unclosed_treated_as_no_yaml() {
+        // Defensive: never split when we can't find a closing fence.
+        let content = "---\nfoo: bar\nno closing fence\n";
+        let (head, body) = split_frontmatter(content);
+        assert_eq!(head, "");
+        assert_eq!(body, content);
+    }
+
     #[test]
     fn test_get_api_key_from_env() {
         // Test that env var is checked (can't easily test keychain in unit tests)
@@ -919,12 +1135,23 @@ mod parse_tests {
     }
 
     #[test]
-    fn test_parse_truncated_json_returns_none() {
-        // Response was cut off mid-JSON — no recovery possible, must warn.
-        let input = "## Summary\n\n<!-- baez-entities\n{\"people\": [{\"name\": \"Bob\"";
+    fn test_parse_truncated_json_returns_none_and_drops_garbage() {
+        // Response was cut off mid-JSON. We must not leak the partial entity
+        // block back to the caller as "markdown" — it would land verbatim in
+        // the rendered note.
+        let input = "## Summary\n- Point\n\n<!-- baez-entities\n{\"people\": [{\"name\": \"Bob\"";
         let (markdown, entities) = parse_summary_output(input);
-        assert_eq!(markdown, input);
         assert!(entities.is_none());
+        assert!(
+            !markdown.contains("baez-entities"),
+            "truncated entity block must not leak into markdown half: {:?}",
+            markdown
+        );
+        assert!(
+            markdown.contains("## Summary"),
+            "markdown half must still be returned: {:?}",
+            markdown
+        );
     }
 
     #[test]
